@@ -4,5 +4,5 @@ USER airflow
 
 RUN pip install --no-cache-dir \
     minio \
-    psycopg2-binary
-
+    psycopg2-binary \
+    psycopg[binary]

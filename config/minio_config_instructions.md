@@ -1,6 +1,9 @@
-# MinIO Configuration Instructions (Draft)
+# MinIO Configuration Instructions
 
-This document describes the basic steps required to configure MinIO for use in the Microscopy Data Management System. The current version is a placeholder and will be expanded later.
+The Docker Compose bootstrap creates the private `microscopy-data` bucket and
+two least-privilege accounts. The ingest account can write only to `ingest/`.
+The promoter account can read/delete `ingest/` and read/write `raw/` and
+`quarantine/`; it cannot delete `raw/`.
 
 ## 1. Accessing MinIO Console
 
@@ -12,11 +15,13 @@ Use the credentials specified in the `docker-compose.yml` file.
 
 ## 2. Creating a Bucket
 
-Create a new bucket that will store microscopy images. The recommended bucket name is:
+The bootstrap creates the storage bucket:
 
-microscopy-images
+microscopy-data
 
-Further bucket structure conventions will be added later.
+Objects use `ingest/`, `raw/`, `derived/`, and `quarantine/` prefixes. Do not
+enable anonymous download: raw microscopy data is catalogued through PostgreSQL
+and remains private.
 
 ## 3. Connecting to MinIO Programmatically
 

@@ -1,17 +1,22 @@
-import uuid
-from PIL import Image
+from dataclasses import dataclass
+from pathlib import Path
+
+from extract import calculate_sha256, extract_image
 
 
-def validate_and_prepare(path, experiment_dir):
-    # Проверяем формат
-    try:
-        Image.open(path)
-    except Exception:
-        raise ValueError("Файл не является корректным изображением.")
+@dataclass(frozen=True)
+class PreparedAsset:
+    path: Path
+    file_format: str
+    byte_size: int
+    sha256: str
 
-    # Генерируем новое имя файла
-    ext = path.suffix
-    new_name = f"{uuid.uuid4()}{ext}"
-    object_path = f"{experiment_dir}/{new_name}"
 
-    return object_path
+def validate_and_prepare(file_path: str) -> PreparedAsset:
+    path = extract_image(file_path)
+    return PreparedAsset(
+        path=path,
+        file_format=path.suffix.lower().lstrip("."),
+        byte_size=path.stat().st_size,
+        sha256=calculate_sha256(path),
+    )

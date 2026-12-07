@@ -1,15 +1,20 @@
+from __future__ import annotations
+
 import io
-import logging
+from datetime import timedelta
 from pathlib import Path
 
 from PIL import Image as PILImage
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QFont, QPixmap
+from PyQt5.QtCore import QDate, Qt
+from PyQt5.QtGui import QPixmap
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDateEdit,
     QFileDialog,
+    QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -17,160 +22,122 @@ from PyQt5.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
-logger = logging.getLogger(__name__)
-
 _PREVIEW_PX = 400
-_GENETIC_LINES = ["C57BL/6", "BALB/c", "DBA/2", "FVB/N", "129/Sv"]
-_PREVIEWABLE = {".tif", ".tiff", ".png", ".jpg", ".jpeg"}
 
-
-# ---------------------------------------------------------------------------
-# Thin wrappers so controller.py keeps its .get() / .set() interface
-# ---------------------------------------------------------------------------
-
-class _StrVar:
-    def __init__(self, widget):
-        self._w = widget
-
-    def get(self) -> str:
-        if hasattr(self._w, "currentText"):
-            return self._w.currentText()
-        return self._w.text()
-
-    def set(self, value: str):
-        if hasattr(self._w, "setText"):
-            self._w.setText(value)
-
-
-class _BoolVar:
-    def __init__(self, checkbox: QCheckBox):
-        self._cb = checkbox
-
-    def get(self) -> bool:
-        return self._cb.isChecked()
-
-
-# ---------------------------------------------------------------------------
-# Main window
-# ---------------------------------------------------------------------------
 
 class ETLView(QMainWindow):
     def __init__(self, controller):
         super().__init__()
         self.controller = controller
-        self.setWindowTitle("Microscopy ETL Uploader")
-        self.setMinimumSize(960, 680)
+        self._marker_checks: dict[str, QCheckBox] = {}
+        self._structure_checks: dict[str, QCheckBox] = {}
+        self.setWindowTitle("Microscopy Lakehouse")
+        self.setMinimumSize(1060, 720)
         self._build_ui()
-        self._expose_accessors()
-
-    # ------------------------------------------------------------------ build
 
     def _build_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
-        root = QVBoxLayout(central)
-        root.setSpacing(12)
-        root.setContentsMargins(16, 16, 16, 16)
+        tabs = QTabWidget()
+        tabs.addTab(self._build_upload_tab(), "Загрузка")
+        tabs.addTab(self._build_search_tab(), "Поиск")
+        self.setCentralWidget(tabs)
 
-        # Title
-        title = QLabel("Microscopy ETL Uploader")
-        title_font = QFont()
-        title_font.setPointSize(16)
-        title_font.setBold(True)
-        title.setFont(title_font)
-        title.setAlignment(Qt.AlignCenter)
-        root.addWidget(title)
+    def _build_upload_tab(self):
+        root = QWidget()
+        layout = QVBoxLayout(root)
+        header = QHBoxLayout()
+        header.addWidget(QLabel("ND2/TIFF Lakehouse uploader"))
+        refresh = QPushButton("Обновить справочники")
+        refresh.clicked.connect(self.controller.refresh_references)
+        header.addStretch()
+        header.addWidget(refresh)
+        layout.addLayout(header)
 
-        # Horizontal splitter: form left, preview right
         splitter = QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
-        root.addWidget(splitter, stretch=1)
+        form_scroll = QScrollArea()
+        form_scroll.setWidgetResizable(True)
+        form_scroll.setFrameShape(QFrame.NoFrame)
+        form_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        form_scroll.setWidget(self._build_upload_form())
+        splitter.addWidget(form_scroll)
+        splitter.addWidget(self._build_preview())
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        splitter.setSizes([640, 420])
+        layout.addWidget(splitter, stretch=1)
+        upload = QPushButton("Загрузить оригинал")
+        upload.setMinimumHeight(42)
+        upload.clicked.connect(self.controller.run_etl)
+        layout.addWidget(upload)
+        return root
 
-        splitter.addWidget(self._build_form())
-        splitter.addWidget(self._build_preview_panel())
-        splitter.setSizes([560, _PREVIEW_PX + 40])
+    def _build_upload_form(self):
+        form = QWidget()
+        form.setMinimumWidth(520)
+        form.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        layout = QVBoxLayout(form)
+        layout.setContentsMargins(0, 0, 8, 0)
+        layout.setSpacing(8)
 
-        # Upload button
-        upload_btn = QPushButton("Загрузить в систему")
-        upload_btn.setFixedHeight(44)
-        btn_font = QFont()
-        btn_font.setPointSize(11)
-        btn_font.setBold(True)
-        upload_btn.setFont(btn_font)
-        upload_btn.setStyleSheet(
-            "QPushButton          { background-color: #4CAF50; color: white;"
-            "                       border-radius: 6px; }"
-            "QPushButton:hover    { background-color: #45a049; }"
-            "QPushButton:disabled { background-color: #aaa; }"
-        )
-        upload_btn.clicked.connect(self.controller.run_etl)
-        root.addWidget(upload_btn)
-        self._upload_btn = upload_btn
-
-    def _build_form(self) -> QWidget:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setSpacing(10)
-
-        # ── File selection ────────────────────────────────────────────────
-        file_group = QGroupBox("Изображение")
-        file_vbox = QVBoxLayout(file_group)
-        file_row = QHBoxLayout()
-
+        file_group = QGroupBox("Оригинальный файл")
+        file_layout = QHBoxLayout(file_group)
         self._file_edit = QLineEdit()
-        self._file_edit.setPlaceholderText("Путь к файлу...")
         self._file_edit.setReadOnly(True)
-
-        choose_btn = QPushButton("Выбрать файл")
-        choose_btn.setFixedWidth(130)
-        choose_btn.clicked.connect(self._on_choose_file)
-
-        file_row.addWidget(self._file_edit)
-        file_row.addWidget(choose_btn)
-        file_vbox.addLayout(file_row)
+        choose = QPushButton("Выбрать ND2/TIFF")
+        choose.clicked.connect(self._choose_file)
+        file_layout.addWidget(self._file_edit)
+        file_layout.addWidget(choose)
         layout.addWidget(file_group)
 
-        # ── Metadata ──────────────────────────────────────────────────────
-        meta_group = QGroupBox("Метаданные")
-        meta_layout = QVBoxLayout(meta_group)
+        catalog_group = QGroupBox("Обязательные связи")
+        catalog_form = QFormLayout(catalog_group)
+        self._experiment_combo = QComboBox()
+        self._instrument_combo = QComboBox()
+        self._operator_combo = QComboBox()
+        catalog_form.addRow("Эксперимент *", self._experiment_combo)
+        catalog_form.addRow("Прибор *", self._instrument_combo)
+        catalog_form.addRow("Оператор", self._operator_combo)
+        layout.addWidget(catalog_group)
 
-        meta_layout.addWidget(QLabel("Название эксперимента:"))
-        self._name_edit = QLineEdit()
-        meta_layout.addWidget(self._name_edit)
+        image_group = QGroupBox("Метаданные снимка")
+        image_form = QFormLayout(image_group)
+        self._resolution_edit = QLineEdit()
+        self._resolution_edit.setPlaceholderText("например, 0.25 µm/px")
+        self._channels_edit = QLineEdit()
+        self._channels_edit.setPlaceholderText("например, 3")
+        image_form.addRow("Разрешение", self._resolution_edit)
+        image_form.addRow("Каналы", self._channels_edit)
+        layout.addWidget(image_group)
 
-        meta_layout.addWidget(QLabel("Генетическая линия:"))
-        self._genetic_combo = QComboBox()
-        self._genetic_combo.addItems(_GENETIC_LINES)
-        meta_layout.addWidget(self._genetic_combo)
-
-        sex_age_row = QHBoxLayout()
-
-        sex_col = QVBoxLayout()
-        sex_col.addWidget(QLabel("Пол:"))
+        subject_group = QGroupBox("Субъект (заполняется целиком или не заполняется)")
+        subject_form = QFormLayout(subject_group)
+        self._genetic_line = QLineEdit()
         self._sex_combo = QComboBox()
-        self._sex_combo.addItems(["male", "female"])
-        sex_col.addWidget(self._sex_combo)
-
-        age_col = QVBoxLayout()
-        age_col.addWidget(QLabel("Возраст (нед.):"))
+        self._sex_combo.addItem("Не указано", None)
+        self._sex_combo.addItem("male", "male")
+        self._sex_combo.addItem("female", "female")
         self._age_edit = QLineEdit()
-        self._age_edit.setPlaceholderText("напр. 12")
-        age_col.addWidget(self._age_edit)
+        subject_form.addRow("Генетическая линия", self._genetic_line)
+        subject_form.addRow("Пол", self._sex_combo)
+        subject_form.addRow("Возраст, недель", self._age_edit)
+        layout.addWidget(subject_group)
 
-        sex_age_row.addLayout(sex_col)
-        sex_age_row.addLayout(age_col)
-        meta_layout.addLayout(sex_age_row)
-        layout.addWidget(meta_group)
-
-        # ── Structures ────────────────────────────────────────────────────
-        struct_group = QGroupBox("Структуры")
-        struct_layout = QVBoxLayout(struct_group)
+        self._markers_group = QGroupBox("IHC-маркеры")
+        self._markers_layout = QGridLayout(self._markers_group)
+        layout.addWidget(self._markers_group)
+        self._structures_group = QGroupBox("Структуры и признаки")
+        structures_layout = QVBoxLayout(self._structures_group)
 
         top_row = QHBoxLayout()
         self._cb_meninges = QCheckBox("Оболочки (meninges)")
@@ -178,159 +145,264 @@ class ETLView(QMainWindow):
         top_row.addWidget(self._cb_meninges)
         top_row.addWidget(self._cb_brain)
         top_row.addStretch()
-        struct_layout.addLayout(top_row)
+        structures_layout.addLayout(top_row)
 
-        men_group = QGroupBox("Уточнение оболочек")
-        men_row = QHBoxLayout(men_group)
-        self._cb_sss = QCheckBox("Верхний сагиттальный синус (SSS)")
+        meninges_group = QGroupBox("Уточнение оболочек")
+        meninges_layout = QHBoxLayout(meninges_group)
+        self._cb_sss = QCheckBox("Верхний сагиттальный синус")
         self._cb_confluence = QCheckBox("Слияние синусов")
         self._cb_transverse = QCheckBox("Поперечный синус")
-        for cb in (self._cb_sss, self._cb_confluence, self._cb_transverse):
-            men_row.addWidget(cb)
-        men_row.addStretch()
-        struct_layout.addWidget(men_group)
+        for checkbox in (self._cb_sss, self._cb_confluence, self._cb_transverse):
+            meninges_layout.addWidget(checkbox)
+        meninges_layout.addStretch()
+        structures_layout.addWidget(meninges_group)
 
-        brain_group = QGroupBox("Уточнение мозга")
-        brain_row = QHBoxLayout(brain_group)
-        self._cb_cortex = QCheckBox("Кора (cortex)")
+        brain_group = QGroupBox("Уточнение головного мозга")
+        brain_layout = QHBoxLayout(brain_group)
+        self._cb_cortex = QCheckBox("Кора")
         self._cb_thalamus = QCheckBox("Таламус")
         self._cb_hypothalamus = QCheckBox("Гипоталамус")
-        for cb in (self._cb_cortex, self._cb_thalamus, self._cb_hypothalamus):
-            brain_row.addWidget(cb)
-        brain_row.addStretch()
-        struct_layout.addWidget(brain_group)
+        for checkbox in (self._cb_cortex, self._cb_thalamus, self._cb_hypothalamus):
+            brain_layout.addWidget(checkbox)
+        brain_layout.addStretch()
+        structures_layout.addWidget(brain_group)
 
-        layout.addWidget(struct_group)
+        phenotype_group = QGroupBox("Признаки")
+        phenotype_layout = QHBoxLayout(phenotype_group)
+        self._cb_lymphatic_vessels = QCheckBox("Лимфатические сосуды")
+        phenotype_layout.addWidget(self._cb_lymphatic_vessels)
+        phenotype_layout.addStretch()
+        structures_layout.addWidget(phenotype_group)
+
+        self._structures_group.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+
+        self._structure_checks = {
+            "meninges": self._cb_meninges,
+            "brain": self._cb_brain,
+            "superior_sagittal_sinus": self._cb_sss,
+            "confluence_of_sinuses": self._cb_confluence,
+            "transverse_sinus": self._cb_transverse,
+            "cortex": self._cb_cortex,
+            "thalamus": self._cb_thalamus,
+            "hypothalamus": self._cb_hypothalamus,
+            "lymphatic_vessels": self._cb_lymphatic_vessels,
+        }
+        layout.addWidget(self._structures_group)
         layout.addStretch()
-        return widget
+        return form
 
-    def _build_preview_panel(self) -> QWidget:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-
-        header = QLabel("Предпросмотр")
-        header_font = QFont()
-        header_font.setBold(True)
-        header.setFont(header_font)
-        header.setAlignment(Qt.AlignCenter)
-        layout.addWidget(header)
-
+    def _build_preview(self):
+        panel = QWidget()
+        panel.setMinimumWidth(340)
+        layout = QVBoxLayout(panel)
+        layout.addWidget(QLabel("Предпросмотр"), alignment=Qt.AlignCenter)
         self._preview_label = QLabel("Файл не выбран")
         self._preview_label.setAlignment(Qt.AlignCenter)
-        self._preview_label.setMinimumSize(_PREVIEW_PX, _PREVIEW_PX)
-        self._preview_label.setFrameShape(QFrame.StyledPanel)
+        self._preview_label.setMinimumSize(320, 320)
         self._preview_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._preview_label.setFrameShape(QFrame.StyledPanel)
         self._preview_label.setWordWrap(True)
         layout.addWidget(self._preview_label, stretch=1)
+        self._file_info = QLabel()
+        self._file_info.setAlignment(Qt.AlignCenter)
+        self._file_info.setWordWrap(True)
+        layout.addWidget(self._file_info)
+        return panel
 
-        # File info shown below the preview image
-        self._info_label = QLabel()
-        self._info_label.setAlignment(Qt.AlignCenter)
-        self._info_label.setWordWrap(True)
-        self._info_label.setStyleSheet("color: #555; font-size: 11px;")
-        layout.addWidget(self._info_label)
+    def _build_search_tab(self):
+        root = QWidget()
+        layout = QVBoxLayout(root)
+        filters = QGroupBox("Фильтры")
+        grid = QGridLayout(filters)
+        self._search_experiment = QComboBox()
+        self._search_sex = QComboBox()
+        self._search_sex.addItem("Любой", None)
+        self._search_sex.addItem("male", "male")
+        self._search_sex.addItem("female", "female")
+        grid.addWidget(QLabel("Эксперимент"), 0, 0)
+        grid.addWidget(self._search_experiment, 0, 1)
+        grid.addWidget(QLabel("Пол"), 0, 2)
+        grid.addWidget(self._search_sex, 0, 3)
 
-        return widget
+        self._date_from_enabled = QCheckBox("Дата загрузки от")
+        self._date_from = QDateEdit(QDate.currentDate())
+        self._date_from.setCalendarPopup(True)
+        self._date_to_enabled = QCheckBox("до")
+        self._date_to = QDateEdit(QDate.currentDate())
+        self._date_to.setCalendarPopup(True)
+        grid.addWidget(self._date_from_enabled, 1, 0)
+        grid.addWidget(self._date_from, 1, 1)
+        grid.addWidget(self._date_to_enabled, 1, 2)
+        grid.addWidget(self._date_to, 1, 3)
 
-    # ------------------------------------------------------------------ slots
+        self._age_from_enabled = QCheckBox("Возраст от")
+        self._age_from = QSpinBox()
+        self._age_from.setRange(0, 10000)
+        self._age_to_enabled = QCheckBox("до")
+        self._age_to = QSpinBox()
+        self._age_to.setRange(0, 10000)
+        grid.addWidget(self._age_from_enabled, 2, 0)
+        grid.addWidget(self._age_from, 2, 1)
+        grid.addWidget(self._age_to_enabled, 2, 2)
+        grid.addWidget(self._age_to, 2, 3)
 
-    def _on_choose_file(self):
+        self._search_markers_group = QGroupBox("Все выбранные маркеры присутствуют")
+        self._search_markers_layout = QHBoxLayout(self._search_markers_group)
+        grid.addWidget(self._search_markers_group, 3, 0, 1, 4)
+        layout.addWidget(filters)
+        button = QPushButton("Найти")
+        button.clicked.connect(self.controller.search)
+        layout.addWidget(button)
+
+        self._results = QTableWidget(0, 11)
+        self._results.setHorizontalHeaderLabels([
+            "Файл", "Asset ID", "Эксперимент", "Прибор", "Загружен", "Формат",
+            "Размер", "Разрешение", "Каналы", "Статус", "S3 URI",
+        ])
+        self._results.setEditTriggers(QTableWidget.NoEditTriggers)
+        self._results.setWordWrap(False)
+        layout.addWidget(self._results, stretch=1)
+        return root
+
+    def set_reference_data(self, data):
+        self._set_combo(self._experiment_combo, data["experiments"], "experiment_id", "name", "Выберите эксперимент")
+        self._set_combo(self._instrument_combo, data["instruments"], "instrument_id", "name", "Выберите прибор")
+        self._set_combo(self._operator_combo, data["operators"], "operator_id", "login", "Не указан")
+        self._set_combo(self._search_experiment, data["experiments"], "experiment_id", "name", "Все эксперименты")
+        self._set_checks(self._markers_layout, self._marker_checks, data["markers"], "marker_code", "display_name")
+        self._set_structure_definitions(data["structures"])
+        self._search_marker_checks = {}
+        self._clear_layout(self._search_markers_layout)
+        for row in data["markers"]:
+            check = QCheckBox(row["display_name"])
+            self._search_marker_checks[row["marker_code"]] = check
+            self._search_markers_layout.addWidget(check)
+        self._search_markers_layout.addStretch()
+
+    @staticmethod
+    def _set_combo(combo, rows, value_key, text_key, placeholder):
+        current = combo.currentData()
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(placeholder, None)
+        for row in rows:
+            combo.addItem(row[text_key], str(row[value_key]))
+        index = combo.findData(current)
+        combo.setCurrentIndex(index if index >= 0 else 0)
+        combo.blockSignals(False)
+
+    def _set_checks(self, layout, target, rows, key, label):
+        previous = {code: checkbox.isChecked() for code, checkbox in target.items()}
+        target.clear()
+        self._clear_layout(layout)
+        for index, row in enumerate(rows):
+            check = QCheckBox(row[label])
+            check.setChecked(previous.get(row[key], False))
+            target[row[key]] = check
+            layout.addWidget(check, index // 2, index % 2)
+
+    def _set_structure_definitions(self, rows):
+        """Keep the legacy hierarchical layout while using catalog-driven labels."""
+        definitions = {row["structure_code"]: row["display_name"] for row in rows}
+        for code, checkbox in self._structure_checks.items():
+            checkbox.setVisible(code in definitions)
+            if code in definitions:
+                checkbox.setText(definitions[code])
+
+    @staticmethod
+    def _clear_layout(layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+    def _choose_file(self):
         path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Выберите изображение",
-            "",
-            "TIFF files (*.tif *.tiff);;"
-            "Microscope files (*.nd2);;"
-            "Images (*.png *.jpg *.jpeg);;"
-            "All files (*.*)",
+            self, "Выберите оригинал", "", "Microscopy raw (*.nd2 *.ND2 *.tif *.TIF *.tiff *.TIFF)"
         )
         if path:
             self._file_edit.setText(path)
             self._update_preview(path)
 
     def _update_preview(self, path: str):
-        suffix = Path(path).suffix.lower()
-
-        if suffix not in _PREVIEWABLE:
+        file_path = Path(path)
+        size = file_path.stat().st_size
+        self._file_info.setText(f"{file_path.name}\n{size / 1024 / 1024:.2f} MiB")
+        if file_path.suffix.lower() not in {".tif", ".tiff"}:
             self._preview_label.setPixmap(QPixmap())
-            self._preview_label.setText(
-                f"Предпросмотр недоступен\nдля формата «{suffix}»"
-            )
-            self._info_label.setText(self._file_info(path))
+            self._preview_label.setText("Предпросмотр ND2 недоступен\nОригинал будет сохранён без преобразования.")
             return
-
         try:
-            img = PILImage.open(path)
-            img.seek(0)  # first frame for multi-page TIFFs
-            img = img.convert("RGB")
-
-            w, h = img.size
-            try:
-                resample = PILImage.Resampling.LANCZOS
-            except AttributeError:
-                resample = PILImage.LANCZOS  # Pillow < 10
-
-            img.thumbnail((_PREVIEW_PX, _PREVIEW_PX), resample)
-
-            buf = io.BytesIO()
-            img.save(buf, format="PNG")
-            buf.seek(0)
-
+            image = PILImage.open(path)
+            image.seek(0)
+            image = image.convert("RGB")
+            image.thumbnail((_PREVIEW_PX, _PREVIEW_PX))
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG")
             pixmap = QPixmap()
-            pixmap.loadFromData(buf.read())
-            self._preview_label.setPixmap(
-                pixmap.scaled(
-                    self._preview_label.width(),
-                    self._preview_label.height(),
-                    Qt.KeepAspectRatio,
-                    Qt.SmoothTransformation,
-                )
-            )
-            self._info_label.setText(
-                f"{Path(path).name}  •  {w} × {h} px\n{self._file_info(path)}"
-            )
+            pixmap.loadFromData(buffer.getvalue())
+            self._preview_label.setPixmap(pixmap)
         except Exception as exc:
-            logger.warning("Preview failed for %s: %s", path, exc)
             self._preview_label.setPixmap(QPixmap())
-            self._preview_label.setText(f"Ошибка предпросмотра:\n{exc}")
-            self._info_label.setText("")
+            self._preview_label.setText(f"Не удалось показать TIFF:\n{exc}")
 
-    @staticmethod
-    def _file_info(path: str) -> str:
-        try:
-            size_kb = Path(path).stat().st_size / 1024
-            return f"{size_kb:.1f} KB"
-        except OSError:
-            return ""
-
-    # ------------------------------------------------------------------ public API
-
-    def choose_file(self) -> str:
-        """Return the currently selected file path (controller compatibility)."""
+    def selected_file(self):
         return self._file_edit.text()
 
-    def show_error(self, message: str):
+    def upload_metadata(self):
+        channels = self._channels_edit.text().strip()
+        try:
+            channel_count = int(channels) if channels else None
+        except ValueError as exc:
+            raise ValueError("Число каналов должно быть целым.") from exc
+        line = self._genetic_line.text().strip()
+        sex = self._sex_combo.currentData()
+        age = self._age_edit.text().strip()
+        subject = None
+        if line or sex or age:
+            try:
+                subject = {"genetic_line": line, "sex": sex, "age_weeks": int(age) if age else None}
+            except ValueError as exc:
+                raise ValueError("Возраст должен быть целым числом.") from exc
+        return {
+            "experiment_id": self._experiment_combo.currentData(),
+            "instrument_id": self._instrument_combo.currentData(),
+            "operator_id": self._operator_combo.currentData(),
+            "image_resolution": self._resolution_edit.text().strip() or None,
+            "channel_count": channel_count,
+            "subject": subject,
+            "markers": {key: check.isChecked() for key, check in self._marker_checks.items()},
+            "structures": {key: check.isChecked() for key, check in self._structure_checks.items()},
+        }
+
+    def search_filters(self):
+        date_from = self._date_from.date().toPyDate() if self._date_from_enabled.isChecked() else None
+        date_to = self._date_to.date().toPyDate() + timedelta(days=1) if self._date_to_enabled.isChecked() else None
+        return {
+            "experiment_id": self._search_experiment.currentData(),
+            "sex": self._search_sex.currentData(),
+            "date_from": date_from,
+            "date_to": date_to,
+            "age_from": self._age_from.value() if self._age_from_enabled.isChecked() else None,
+            "age_to": self._age_to.value() if self._age_to_enabled.isChecked() else None,
+            "markers": [key for key, check in self._search_marker_checks.items() if check.isChecked()],
+        }
+
+    def set_search_results(self, rows):
+        self._results.setRowCount(len(rows))
+        for row_index, row in enumerate(rows):
+            values = [
+                row["original_filename"], str(row["asset_id"]), row["experiment_name"], row["instrument_name"],
+                row["uploaded_at"].isoformat(sep=" ", timespec="seconds"), row["file_format"],
+                str(row["byte_size"]), row["image_resolution"] or "", str(row["channel_count"] or ""),
+                row["lifecycle_status"], row["s3_uri"],
+            ]
+            for column, value in enumerate(values):
+                self._results.setItem(row_index, column, QTableWidgetItem(value))
+        self._results.resizeColumnsToContents()
+
+    def show_error(self, message):
         QMessageBox.critical(self, "Ошибка", message)
 
-    def show_success(self, message: str):
+    def show_success(self, message):
         QMessageBox.information(self, "Успех", message)
-
-    # ------------------------------------------------------------------ accessors
-
-    def _expose_accessors(self):
-        """Expose Tkinter-style .get()/.set() wrappers so controller.py is unchanged."""
-        self.file_path_var = _StrVar(self._file_edit)
-        self.name_var = _StrVar(self._name_edit)
-        self.genetic_line = _StrVar(self._genetic_combo)
-        self.sex = _StrVar(self._sex_combo)
-        self.age_weeks = _StrVar(self._age_edit)
-        self.flags = {
-            "meninges":             _BoolVar(self._cb_meninges),
-            "brain":                _BoolVar(self._cb_brain),
-            "sss":                  _BoolVar(self._cb_sss),
-            "confluence_of_sinuses": _BoolVar(self._cb_confluence),
-            "transverse_sinus":     _BoolVar(self._cb_transverse),
-            "cortex":               _BoolVar(self._cb_cortex),
-            "thalamus":             _BoolVar(self._cb_thalamus),
-            "hypothalamus":         _BoolVar(self._cb_hypothalamus),
-        }

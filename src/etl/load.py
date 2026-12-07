@@ -1,162 +1,73 @@
+"""MinIO operations. Raw objects are intentionally never deleted here."""
+
 from pathlib import Path
+from uuid import UUID, uuid4
+
 from minio import Minio
-import psycopg
-import logging
+from minio.commonconfig import CopySource
 
-logger = logging.getLogger(__name__)
-
-_MINIO_ENDPOINT = "localhost:9000"
-_MINIO_ACCESS_KEY = "microscopy"
-_MINIO_SECRET_KEY = "microscopy123"
-_BUCKET = "testbucket"
-_PREFIX = "staging"
-
-
-def _minio_client() -> Minio:
-    return Minio(
-        _MINIO_ENDPOINT,
-        access_key=_MINIO_ACCESS_KEY,
-        secret_key=_MINIO_SECRET_KEY,
-        secure=False,
-    )
+from config import (
+    MINIO_BUCKET,
+    MINIO_ENDPOINT,
+    MINIO_INGEST_ACCESS_KEY,
+    MINIO_INGEST_SECRET_KEY,
+    MINIO_PROMOTER_ACCESS_KEY,
+    MINIO_PROMOTER_SECRET_KEY,
+    MINIO_SECURE,
+)
 
 
-def load_to_minio(local_path) -> str:
-    client = _minio_client()
-    if not client.bucket_exists(_BUCKET):
-        client.make_bucket(_BUCKET)
-    filename = Path(local_path).name
-    object_name = f"{_PREFIX}/{filename}"
-    client.fput_object(_BUCKET, object_name, str(local_path))
-    return f"{_BUCKET}/{object_name}"
+class ObjectStore:
+    def __init__(self, bucket: str = MINIO_BUCKET):
+        self.bucket = bucket
+        self._ingest = Minio(
+            MINIO_ENDPOINT,
+            access_key=MINIO_INGEST_ACCESS_KEY,
+            secret_key=MINIO_INGEST_SECRET_KEY,
+            secure=MINIO_SECURE,
+        )
+        self._promoter = Minio(
+            MINIO_ENDPOINT,
+            access_key=MINIO_PROMOTER_ACCESS_KEY,
+            secret_key=MINIO_PROMOTER_SECRET_KEY,
+            secure=MINIO_SECURE,
+        )
 
+    def ingest(self, event_id: UUID, source: Path) -> str:
+        key = f"ingest/{event_id}/{source.name}"
+        self._ingest.fput_object(self.bucket, key, str(source))
+        return key
 
-def remove_from_minio(s3_path: str) -> None:
-    """Remove an object from MinIO given its s3_path (bucket/object_name).
-    Called to clean up an orphaned file when the DB insert fails after a successful upload.
-    """
-    parts = s3_path.split("/", 1)
-    if len(parts) != 2:
-        logger.warning("Cannot parse s3_path for cleanup: %s", s3_path)
-        return
-    bucket, object_name = parts
-    try:
-        _minio_client().remove_object(bucket, object_name)
-        logger.info("Cleaned up orphaned MinIO object: %s", s3_path)
-    except Exception as exc:
-        logger.error("Failed to remove MinIO object %s: %s", s3_path, exc)
-
-
-def insert_metadata(conn_string: str, metadata: dict, s3_path: str) -> None:
-    """
-    metadata: словарь с данными мыши и эксперимента
-    s3_path: путь к файлу в S3 (например testbucket/staging/file.tiff)
-    """
-    with psycopg.connect(conn_string) as conn:
-        with conn.cursor() as cursor:
-
-            # Lookup or insert mouse — avoid duplicates for the same subject
-            cursor.execute(
-                """
-                SELECT id FROM mice
-                WHERE user_id=%s AND genetic_line=%s AND sex=%s
-                  AND age_weeks=%s AND device_id=%s
-                """,
-                (
-                    metadata["user_id"],
-                    metadata["genetic_line"],
-                    metadata["sex"],
-                    metadata["age_weeks"],
-                    metadata["device_id"],
-                ),
-            )
-            row = cursor.fetchone()
-            if row:
-                mouse_id = row[0]
-            else:
-                cursor.execute(
-                    """
-                    INSERT INTO mice (user_id, genetic_line, sex, age_weeks, device_id)
-                    VALUES (%s, %s, %s, %s, %s)
-                    RETURNING id
-                    """,
-                    (
-                        metadata["user_id"],
-                        metadata["genetic_line"],
-                        metadata["sex"],
-                        metadata["age_weeks"],
-                        metadata["device_id"],
-                    ),
-                )
-                mouse_id = cursor.fetchone()[0]
-
-            # Lookup or insert experiment by name — avoid creating duplicates
-            cursor.execute(
-                "SELECT id FROM experiments WHERE name=%s",
-                (metadata["name"],),
-            )
-            row = cursor.fetchone()
-            if row:
-                experiment_id = row[0]
-            else:
-                cursor.execute(
-                    "INSERT INTO experiments (name) VALUES (%s) RETURNING id",
-                    (metadata["name"],),
-                )
-                experiment_id = cursor.fetchone()[0]
-
-            # Link mouse ↔ experiment; ignore if the association already exists
-            cursor.execute(
-                """
-                INSERT INTO mice_experiments (mouse_id, experiment_id)
-                VALUES (%s, %s)
-                ON CONFLICT DO NOTHING
-                """,
-                (mouse_id, experiment_id),
+    def assert_size(self, key: str, expected_size: int) -> None:
+        actual_size = self._promoter.stat_object(self.bucket, key).size
+        if actual_size != expected_size:
+            raise ValueError(
+                f"Размер объекта MinIO ({actual_size}) не совпадает с размером файла ({expected_size})."
             )
 
-            # Structures record — always new per image upload
-            cursor.execute(
-                """
-                INSERT INTO structures (mouse_id, meninges, brain)
-                VALUES (%s, %s, %s)
-                RETURNING id
-                """,
-                (mouse_id, metadata["meninges"], metadata["brain"]),
-            )
-            structure_id = cursor.fetchone()[0]
+    def promote_to_raw(self, ingest_key: str, asset_id: UUID, file_format: str) -> str:
+        raw_key = f"raw/{asset_id}/original.{file_format}"
+        self._promoter.copy_object(
+            self.bucket,
+            raw_key,
+            CopySource(self.bucket, ingest_key),
+        )
+        return raw_key
 
-            cursor.execute(
-                """
-                INSERT INTO structures_meninges
-                    (structures_id, superior_sagittal_sinus, confluence_of_sinuses, transverse_sinus)
-                VALUES (%s, %s, %s, %s)
-                """,
-                (
-                    structure_id,
-                    metadata["superior_sagittal_sinus"],
-                    metadata["confluence_of_sinuses"],
-                    metadata["transverse_sinus"],
-                ),
-            )
+    def delete_ingest(self, key: str) -> None:
+        if not key.startswith("ingest/"):
+            raise ValueError("Удалять можно только временные объекты ingest.")
+        self._promoter.remove_object(self.bucket, key)
 
-            cursor.execute(
-                """
-                INSERT INTO structures_brain (structures_id, cortex, thalamus, hypothalamus)
-                VALUES (%s, %s, %s, %s)
-                """,
-                (
-                    structure_id,
-                    metadata["cortex"],
-                    metadata["thalamus"],
-                    metadata["hypothalamus"],
-                ),
-            )
+    def quarantine(self, key: str, event_id: UUID) -> str:
+        if not key.startswith("ingest/"):
+            raise ValueError("В quarantine можно перемещать только ingest-объекты.")
+        filename = key.rsplit("/", 1)[-1]
+        destination = f"quarantine/{event_id}/{filename}"
+        self._promoter.copy_object(self.bucket, destination, CopySource(self.bucket, key))
+        self._promoter.remove_object(self.bucket, key)
+        return destination
 
-            cursor.execute(
-                """
-                INSERT INTO images (mouse_id, experiment_id, structure_id, s3_path)
-                VALUES (%s, %s, %s, %s)
-                """,
-                (mouse_id, experiment_id, structure_id, s3_path),
-            )
+    @staticmethod
+    def new_asset_id() -> UUID:
+        return uuid4()
